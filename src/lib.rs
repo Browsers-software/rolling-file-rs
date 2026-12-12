@@ -39,6 +39,13 @@ use std::{
 pub trait RollingCondition {
     /// Determine and return whether or not the file should be rolled over.
     fn should_rollover(&mut self, now: &SystemTime, current_filesize: u64) -> bool;
+
+    /// Called once when an appender is created on a file that already exists,
+    /// with that file's last modification time.
+    /// Conditions that track the time of the last write can use it to decide
+    /// on the first write, even if the process has not written anything yet.
+    /// The default implementation does nothing.
+    fn set_last_write(&mut self, _last_write: SystemTime) {}
 }
 
 /// Determines how often a file should be rolled over
@@ -128,6 +135,10 @@ impl Default for RollingConditionBasic {
 }
 
 impl RollingCondition for RollingConditionBasic {
+    fn set_last_write(&mut self, last_write: SystemTime) {
+        self.last_write_opt = Some(last_write);
+    }
+
     fn should_rollover(&mut self, now: &SystemTime, current_filesize: u64) -> bool {
         let mut rollover = false;
         if let Some(frequency) = self.frequency_opt.as_ref() {
@@ -208,8 +219,19 @@ where
             current_filesize: 0,
             writer_opt: None,
         };
+        // If the file already exists, its modification time tells the condition
+        // when it was last written to. This is unavailable for a new file or on
+        // platforms without modification times, in which case we do without.
+        // An empty file has nothing worth rolling over, so it is ignored too.
+        let last_write = fs::metadata(rfa.filename_for(0))
+            .ok()
+            .filter(|m| m.len() > 0)
+            .and_then(|m| m.modified().ok());
         // Fail if we can't open the file initially...
         rfa.open_writer_if_needed()?;
+        if let Some(last_write) = last_write {
+            rfa.condition.set_last_write(last_write);
+        }
         Ok(rfa)
     }
 
@@ -393,6 +415,89 @@ mod t {
             _tempdir: tempdir,
             rolling,
         }
+    }
+
+    /// Creates an appender on a log file that already contains "old\n" and was last modified at `modified`.
+    fn build_context_with_existing_file(condition: RollingConditionBasic, modified: SystemTime) -> Context {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path().join("test.log");
+        fs::write(&path, "old\n").unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let rolling = BasicRollingFileAppender::new(path, condition, 9).unwrap();
+        Context {
+            _tempdir: tempdir,
+            rolling,
+        }
+    }
+
+    /// For each frequency: a time in the same period as the modification time,
+    /// and a time in the next period.
+    fn existing_file_cases() -> Vec<(RollingConditionBasic, SystemTime, SystemTime)> {
+        vec![
+            (RollingConditionBasic::new().daily(), at(10, 23, 59, 59), at(11, 0, 0, 0)),
+            (RollingConditionBasic::new().hourly(), at(10, 12, 59, 59), at(10, 13, 0, 0)),
+            (RollingConditionBasic::new().frequency(RollingFrequency::EveryMinute), at(10, 12, 30, 59), at(10, 12, 31, 0)),
+        ]
+    }
+
+    #[test]
+    fn existing_file_from_earlier_period_rolls_over() {
+        for (condition, _, next_period) in existing_file_cases() {
+            let mut c = build_context_with_existing_file(condition, at(10, 12, 30, 15));
+            c.rolling.write_with_datetime(b"new\n", &next_period).unwrap();
+            c.flush();
+            c.verify_contains("old", 1);
+            c.verify_not_contains("new", 1);
+            c.verify_contains("new", 0);
+            c.verify_not_contains("old", 0);
+        }
+    }
+
+    #[test]
+    fn existing_file_from_current_period_does_not_roll_over() {
+        for (condition, same_period, _) in existing_file_cases() {
+            let mut c = build_context_with_existing_file(condition, at(10, 12, 30, 15));
+            c.rolling.write_with_datetime(b"new\n", &same_period).unwrap();
+            c.flush();
+            c.verify_contains("old", 0);
+            c.verify_contains("new", 0);
+            assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(1)).exists());
+        }
+    }
+
+    #[test]
+    fn existing_empty_file_does_not_roll_over() {
+        let mut c = build_context_with_existing_file(RollingConditionBasic::new().daily(), at(10, 12, 30, 15));
+        let path = c.rolling.filename_for(0);
+        fs::write(&path, "").unwrap();
+        // Reopen, as the file is now empty.
+        c.rolling = BasicRollingFileAppender::new(path, RollingConditionBasic::new().daily(), 9).unwrap();
+        c.rolling.write_with_datetime(b"new\n", &at(11, 0, 0, 0)).unwrap();
+        c.flush();
+        c.verify_contains("new", 0);
+        assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(1)).exists());
+    }
+
+    #[test]
+    fn existing_file_daily_and_max_size() {
+        let condition = RollingConditionBasic::new().daily().max_size(10);
+        // Same day and below the size limit: keep appending.
+        let mut c = build_context_with_existing_file(condition, at(10, 12, 0, 0));
+        c.rolling.write_with_datetime(b"0123456789", &at(10, 13, 0, 0)).unwrap();
+        assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(1)).exists());
+        // Now over the size limit: roll over although it is still the same day.
+        c.rolling.write_with_datetime(b"new\n", &at(10, 14, 0, 0)).unwrap();
+        c.flush();
+        c.verify_contains("old", 1);
+        c.verify_contains("0123456789", 1);
+        c.verify_contains("new", 0);
+        // Next day: roll over although the file is below the size limit.
+        c.rolling.write_with_datetime(b"next\n", &at(11, 0, 0, 0)).unwrap();
+        c.flush();
+        c.verify_contains("new", 1);
+        c.verify_contains("next", 0);
     }
 
     #[test]
