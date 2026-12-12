@@ -24,7 +24,6 @@
 //! ```
 #![deny(warnings)]
 
-use chrono::prelude::*;
 use std::{
     convert::TryFrom,
     ffi::OsString,
@@ -33,12 +32,13 @@ use std::{
     io,
     io::{BufWriter, Write},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Determines when a file should be "rolled over".
 pub trait RollingCondition {
     /// Determine and return whether or not the file should be rolled over.
-    fn should_rollover(&mut self, now: &DateTime<Local>, current_filesize: u64) -> bool;
+    fn should_rollover(&mut self, now: &SystemTime, current_filesize: u64) -> bool;
 }
 
 /// Determines how often a file should be rolled over
@@ -50,21 +50,23 @@ pub enum RollingFrequency {
 }
 
 impl RollingFrequency {
-    /// Calculates a datetime that will be different if data should be in
-    /// different files.
-    pub fn equivalent_datetime(&self, dt: &DateTime<Local>) -> DateTime<Local> {
-        match self {
-            RollingFrequency::EveryDay => Local
-                .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), 0, 0, 0)
-                .unwrap(),
-            RollingFrequency::EveryHour => Local
-                .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), dt.hour(), 0, 0)
-                .unwrap(),
-            RollingFrequency::EveryMinute => Local
-                .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), 0)
-                .unwrap(),
-        }
+    /// Returns whether `now` and `last_write` fall into the same period, i.e.
+    /// whether data written at both times belongs in the same file.
+    ///
+    /// Periods are aligned to UTC (not local time). Times before the Unix
+    /// epoch are treated as the epoch itself.
+    pub fn are_equivalent(&self, now: &SystemTime, last_write: &SystemTime) -> bool {
+        let period_secs = match self {
+            RollingFrequency::EveryDay => 24 * 60 * 60,
+            RollingFrequency::EveryHour => 60 * 60,
+            RollingFrequency::EveryMinute => 60,
+        };
+        secs_since_epoch(now) / period_secs == secs_since_epoch(last_write) / period_secs
     }
+}
+
+fn secs_since_epoch(time: &SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Implements a rolling condition based on a certain frequency
@@ -79,7 +81,7 @@ impl RollingFrequency {
 /// ```
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RollingConditionBasic {
-    last_write_opt: Option<DateTime<Local>>,
+    last_write_opt: Option<SystemTime>,
     frequency_opt: Option<RollingFrequency>,
     max_size_opt: Option<u64>,
 }
@@ -126,11 +128,11 @@ impl Default for RollingConditionBasic {
 }
 
 impl RollingCondition for RollingConditionBasic {
-    fn should_rollover(&mut self, now: &DateTime<Local>, current_filesize: u64) -> bool {
+    fn should_rollover(&mut self, now: &SystemTime, current_filesize: u64) -> bool {
         let mut rollover = false;
         if let Some(frequency) = self.frequency_opt.as_ref() {
             if let Some(last_write) = self.last_write_opt.as_ref() {
-                if frequency.equivalent_datetime(now) != frequency.equivalent_datetime(last_write) {
+                if !frequency.are_equivalent(now, last_write) {
                     rollover = true;
                 }
             }
@@ -278,7 +280,7 @@ where
     }
 
     /// Writes data using the given datetime to calculate the rolling condition
-    pub fn write_with_datetime(&mut self, buf: &[u8], now: &DateTime<Local>) -> io::Result<usize> {
+    pub fn write_with_datetime(&mut self, buf: &[u8], now: &SystemTime) -> io::Result<usize> {
         if self.condition.should_rollover(now, self.current_filesize) {
             if let Err(e) = self.rollover() {
                 // If we can't rollover, just try to continue writing anyway
@@ -313,7 +315,7 @@ where
     RC: RollingCondition,
 {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let now = Local::now();
+        let now = SystemTime::now();
         self.write_with_datetime(buf, &now)
     }
 
@@ -332,6 +334,13 @@ pub type BasicRollingFileAppender = RollingFileAppender<RollingConditionBasic>;
 #[cfg(test)]
 mod t {
     use super::*;
+    use std::time::Duration;
+
+    /// Builds a timestamp `day` days after the Unix epoch, at the given UTC time of day.
+    /// Only the relative order of days matters to the tests, so the day number is arbitrary.
+    fn at(day: u64, hour: u64, min: u64, sec: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(day * 86400 + hour * 3600 + min * 60 + sec)
+    }
 
     struct Context {
         _tempdir: tempfile::TempDir,
@@ -390,19 +399,19 @@ mod t {
     fn frequency_every_day() {
         let mut c = build_context(RollingConditionBasic::new().daily(), 9, None);
         c.rolling
-            .write_with_datetime(b"Line 1\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"Line 1\n", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 2\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 0).unwrap())
+            .write_with_datetime(b"Line 2\n", &at(0, 1, 3, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 3\n", &Local.with_ymd_and_hms(2021, 3, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 3\n", &at(1, 1, 4, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 4\n", &Local.with_ymd_and_hms(2021, 5, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 4\n", &at(2, 1, 4, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 5\n", &Local.with_ymd_and_hms(2022, 5, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 5\n", &at(5, 1, 4, 0))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(4)).exists());
         c.flush();
@@ -417,19 +426,19 @@ mod t {
     fn frequency_every_day_limited_files() {
         let mut c = build_context(RollingConditionBasic::new().daily(), 2, None);
         c.rolling
-            .write_with_datetime(b"Line 1\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"Line 1\n", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 2\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 0).unwrap())
+            .write_with_datetime(b"Line 2\n", &at(0, 1, 3, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 3\n", &Local.with_ymd_and_hms(2021, 3, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 3\n", &at(1, 1, 4, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 4\n", &Local.with_ymd_and_hms(2021, 5, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 4\n", &at(2, 1, 4, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 5\n", &Local.with_ymd_and_hms(2022, 5, 31, 1, 4, 0).unwrap())
+            .write_with_datetime(b"Line 5\n", &at(5, 1, 4, 0))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(4)).exists());
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(3)).exists());
@@ -443,16 +452,16 @@ mod t {
     fn frequency_every_hour() {
         let mut c = build_context(RollingConditionBasic::new().hourly(), 9, None);
         c.rolling
-            .write_with_datetime(b"Line 1\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"Line 1\n", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 2\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 2).unwrap())
+            .write_with_datetime(b"Line 2\n", &at(0, 1, 3, 2))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 3\n", &Local.with_ymd_and_hms(2021, 3, 30, 2, 1, 0).unwrap())
+            .write_with_datetime(b"Line 3\n", &at(0, 2, 1, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 4\n", &Local.with_ymd_and_hms(2021, 3, 31, 2, 1, 0).unwrap())
+            .write_with_datetime(b"Line 4\n", &at(1, 2, 1, 0))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(3)).exists());
         c.flush();
@@ -470,22 +479,22 @@ mod t {
             None,
         );
         c.rolling
-            .write_with_datetime(b"Line 1\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"Line 1\n", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 2\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"Line 2\n", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 3\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 4).unwrap())
+            .write_with_datetime(b"Line 3\n", &at(0, 1, 2, 4))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 4\n", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 0).unwrap())
+            .write_with_datetime(b"Line 4\n", &at(0, 1, 3, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 5\n", &Local.with_ymd_and_hms(2021, 3, 30, 2, 3, 0).unwrap())
+            .write_with_datetime(b"Line 5\n", &at(0, 2, 3, 0))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"Line 6\n", &Local.with_ymd_and_hms(2022, 3, 30, 2, 3, 0).unwrap())
+            .write_with_datetime(b"Line 6\n", &at(3, 2, 3, 0))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(4)).exists());
         c.flush();
@@ -501,22 +510,19 @@ mod t {
     fn max_size() {
         let mut c = build_context(RollingConditionBasic::new().max_size(10), 9, None);
         c.rolling
-            .write_with_datetime(b"12345", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"12345", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"6789", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 3).unwrap())
+            .write_with_datetime(b"6789", &at(0, 1, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"0", &Local.with_ymd_and_hms(2021, 3, 30, 2, 3, 3).unwrap())
+            .write_with_datetime(b"0", &at(0, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(
-                b"abcdefghijklmn",
-                &Local.with_ymd_and_hms(2021, 3, 31, 2, 3, 3).unwrap(),
-            )
+            .write_with_datetime(b"abcdefghijklmn", &at(1, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"ZZZ", &Local.with_ymd_and_hms(2022, 3, 31, 1, 2, 3).unwrap())
+            .write_with_datetime(b"ZZZ", &at(4, 1, 2, 3))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(3)).exists());
         c.flush();
@@ -529,26 +535,23 @@ mod t {
     fn max_size_existing() {
         let mut c = build_context(RollingConditionBasic::new().max_size(10), 9, None);
         c.rolling
-            .write_with_datetime(b"12345", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"12345", &at(0, 1, 2, 3))
             .unwrap();
         // close the file and make sure that it can re-open it, and that it
         // resets the file size properly.
         c.rolling.writer_opt.take();
         c.rolling.current_filesize = 0;
         c.rolling
-            .write_with_datetime(b"6789", &Local.with_ymd_and_hms(2021, 3, 30, 1, 3, 3).unwrap())
+            .write_with_datetime(b"6789", &at(0, 1, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"0", &Local.with_ymd_and_hms(2021, 3, 30, 2, 3, 3).unwrap())
+            .write_with_datetime(b"0", &at(0, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(
-                b"abcdefghijklmn",
-                &Local.with_ymd_and_hms(2021, 3, 31, 2, 3, 3).unwrap(),
-            )
+            .write_with_datetime(b"abcdefghijklmn", &at(1, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"ZZZ", &Local.with_ymd_and_hms(2022, 3, 31, 1, 2, 3).unwrap())
+            .write_with_datetime(b"ZZZ", &at(4, 1, 2, 3))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(3)).exists());
         c.flush();
@@ -561,22 +564,19 @@ mod t {
     fn daily_and_max_size() {
         let mut c = build_context(RollingConditionBasic::new().daily().max_size(10), 9, None);
         c.rolling
-            .write_with_datetime(b"12345", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"12345", &at(0, 1, 2, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"6789", &Local.with_ymd_and_hms(2021, 3, 30, 2, 3, 3).unwrap())
+            .write_with_datetime(b"6789", &at(0, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"0", &Local.with_ymd_and_hms(2021, 3, 31, 2, 3, 3).unwrap())
+            .write_with_datetime(b"0", &at(1, 2, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(
-                b"abcdefghijklmn",
-                &Local.with_ymd_and_hms(2021, 3, 31, 3, 3, 3).unwrap(),
-            )
+            .write_with_datetime(b"abcdefghijklmn", &at(1, 3, 3, 3))
             .unwrap();
         c.rolling
-            .write_with_datetime(b"ZZZ", &Local.with_ymd_and_hms(2021, 3, 31, 4, 4, 4).unwrap())
+            .write_with_datetime(b"ZZZ", &at(1, 4, 4, 4))
             .unwrap();
         assert!(!AsRef::<Path>::as_ref(&c.rolling.filename_for(3)).exists());
         c.flush();
@@ -609,7 +609,7 @@ mod t {
         // implicit flush only after capacity is reached
         loop {
             c.rolling
-                .write_with_datetime(b"dummy", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+                .write_with_datetime(b"dummy", &at(0, 1, 2, 3))
                 .unwrap();
             if c.rolling.current_filesize <= 100_000 {
                 c.verify_not_contains("dummy", 0);
@@ -622,7 +622,7 @@ mod t {
         // explicit flush
         c.verify_not_contains("12345", 0);
         c.rolling
-            .write_with_datetime(b"12345", &Local.with_ymd_and_hms(2021, 3, 30, 1, 2, 3).unwrap())
+            .write_with_datetime(b"12345", &at(0, 1, 2, 3))
             .unwrap();
         c.flush();
         c.verify_contains("12345", 0);
